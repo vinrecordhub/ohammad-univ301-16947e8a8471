@@ -163,11 +163,20 @@ def notify(title, body, urgent=True):
             log(f"ntfy push failed: {e}")
 
 
+# Sections already seen/alerted before this fix, so they don't fire one more time
+_MIGRATION_SEEN = {"53015", "53016", "63112"}
+_MIGRATION_ALERTED = {"63112:Open w/ Req"}
+
+
 def load_state():
     try:
-        return json.loads(STATE_FILE.read_text())
+        st = json.loads(STATE_FILE.read_text())
     except Exception:
-        return {}
+        return {"status": {}, "seen": [], "alerted": []}
+    if "status" not in st:  # old flat format {class_nbr: status}
+        st = {"status": st, "seen": sorted(set(st) | _MIGRATION_SEEN),
+              "alerted": sorted(_MIGRATION_ALERTED)}
+    return st
 
 
 def save_state(state):
@@ -180,31 +189,43 @@ def check(headless=True):
     if not sections:
         raise RuntimeError("Search returned no sections (page layout may have changed)")
     tracked = [s for s in sections if is_tracked(s)]
-    old = load_state()
-    new = {s["class_nbr"]: s["status"] for s in tracked}
+    state = load_state()
+    statuses = state["status"]          # remembered even when a section drops out of results
+    seen = set(state["seen"])
+    alerted = set(state["alerted"])     # "class_nbr:status" pairs already pushed once
 
     summary = ", ".join(f'{s["section"]} ({s["class_nbr"]}): {s["status"]}' for s in tracked)
     log(f"Checked {len(sections)} sections; tracking {len(tracked)} → {summary or 'none found!'}")
 
     opened = []
     for s in tracked:
-        prev = old.get(s["class_nbr"])
-        if s["status"] != "Closed" and prev != s["status"]:
-            opened.append(s)
-        elif prev and prev != s["status"]:
-            notify(f'{s["section"]} is {s["status"]} again', f'Class {s["class_nbr"]} changed: {prev} → {s["status"]}', urgent=False)
-        elif prev is None and old:
+        nbr, status = s["class_nbr"], s["status"]
+        prev = statuses.get(nbr)
+        key = f"{nbr}:{status}"
+        if nbr not in seen and seen:
             notify("New Heileman section listed",
-                   f'{s["section"]} ({s["class_nbr"]}) {s["session"]} — {s["status"]}', urgent=False)
+                   f'{s["section"]} ({nbr}) {s["session"]} — {status}', urgent=False)
+        if status == "Open" and prev != "Open":
+            opened.append(s)                       # truly open → urgent siren
+        elif status not in ("Closed", "Open") and key not in alerted:
+            # e.g. "Open w/ Req": seats reserved for certain students — one quiet heads-up only
+            notify(f'{s["section"]} is {status} (reserved seats)',
+                   f'Class #{nbr} · {s["session"]} {s["dates"]}. Seats are held for students who meet a '
+                   f'requirement — check Class Details > Enrollment Requirements in UAccess to see if you qualify.',
+                   urgent=False)
+            alerted.add(key)
+        elif prev and prev != status and status == "Closed":
+            notify(f'{s["section"]} is Closed again', f'Class {nbr} changed: {prev} → Closed', urgent=False)
+        statuses[nbr] = status
+        seen.add(nbr)
 
     for s in opened:
-        note = " (open with requirements — check Enrollment Options)" if "Req" in s["status"] else ""
-        notify(f'🚨 {s["section"]} is {s["status"].upper()}!',
-               f'Class #{s["class_nbr"]} · {", ".join(s["instructors"])} · {s["session"]} {s["dates"]}{note}. Enroll now in UAccess.')
+        notify(f'🚨 {s["section"]} is OPEN!',
+               f'Class #{s["class_nbr"]} · {", ".join(s["instructors"])} · {s["session"]} {s["dates"]}. Enroll now in UAccess.')
     if opened and OPEN_UACCESS_ON_ALERT and platform.system() == "Darwin":
         subprocess.run(["open", UACCESS_URL], check=False)
 
-    save_state(new)
+    save_state({"status": statuses, "seen": sorted(seen), "alerted": sorted(alerted)})
     return tracked
 
 
